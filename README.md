@@ -14,11 +14,15 @@ open build/SnoreLabImporter.app
 
 The default build uses local ad hoc signing. For a signing identity in your keychain, use `make build IDENTITY="Your signing identity"`. This project does not ship a notarized binary. Rebuilding can require reselecting your destination.
 
-For regular use, copy the app to Applications before launching it. Choose a dedicated, local import folder in the first dialog. Avoid granting access to an entire document library. If prompted, allow Downloads access. Use the moon icon to check the latest scan, run **Import Now**, change or forget the destination, or enable **Launch at Login**. Login items may require approval in System Settings. Disable login at startup before removing the app.
+For regular use, copy the app to Applications before launching it. Click **Choose Destination…** and select a dedicated local import folder. Avoid granting access to an entire document library. If prompted, allow Downloads access. Reopen the app in Finder to see the full destination path and status. Use the moon and **SL** menu to check the latest scan, run **Import Now**, change or forget the destination, or enable **Launch at Login**. Login items may require approval in System Settings. Disable login at startup before removing the app.
 
 ## What gets copied
 
-The app scans the top level of Downloads on launch and every minute while running. It recognizes the following English export formats by filename and quoted first line.
+The app checks the top level of Downloads on launch, on wake, when you choose a destination and on **Import Now**. While running, it uses macOS Dispatch filesystem events to detect directory changes and writes to matching CSVs. It groups bursts of notifications after 0.5 seconds of quiet. There is no repeating timer. A recent write schedules a one-time check after the remaining settling period. Notifications received during a scan are queued for a follow-up.
+
+Keep the app running for automatic imports. If the Downloads folder itself is removed and later recreated, click **Import Now** to reconnect. Each matching file uses a file descriptor while watched. If the system reports too many open files, move old exports out of Downloads and retry.
+
+It recognizes the following English export formats by filename and quoted first line.
 
 | Filename | CSV title |
 | --- | --- |
@@ -33,7 +37,7 @@ Matching names with identical contents are skipped. Changed contents get a short
 
 App Sandbox allows read access to Downloads, including unrelated files. The importer filters filenames before opening candidates. A security-scoped bookmark stores access to the folder chosen through the system picker. The app requests no general Documents or network entitlement. **Forget Destination** clears the saved bookmark and pauses imports. The app does not control any sync service already running on your folders.
 
-Tests use generated files in a temporary directory. They exercise the copy logic independently of the macOS permission dialogs and login items.
+Tests use generated files in a temporary directory. They exercise copying and real filesystem notifications, including slow writes, batch arrival, atomic replacement, cancellation and idle behavior. The macOS permission dialogs and login items are outside the test harness.
 
 ## License
 
