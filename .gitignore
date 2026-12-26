@@ -1,0 +1,6 @@
+/build/
+/.cache/
+.DS_Store
+*.csv
+*.m4a
+*.wav
