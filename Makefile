@@ -17,3 +17,4 @@ test:
 	./build/tests
 	$(SWIFT) -swift-version 6 Sources/Importer.swift Sources/DownloadsWatcher.swift Tests/WatchTests.swift -o build/watch-tests
 	./build/watch-tests
+	python3 -m unittest discover -s Tests -p 'test_*.py'
