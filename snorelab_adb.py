@@ -71,6 +71,45 @@ uiautomator dump "$f" >/dev/null && cat "$f"''')
             raise ImportFailure("Unlock the phone and bring SnoreLab to the foreground.")
         return [n for n in nodes if n.get("package") == PACKAGE and n.get("enabled") == "true"]
 
+    def unlocked(self):
+        # A lit screen and an occluded keyguard can both mean "still locked".
+        state = self.shell(
+            "dumpsys power | grep 'mWakefulness='; "
+            "dumpsys window policy | grep -E '^[[:space:]]*(showing|mIsShowing)='"
+        )
+        power = re.findall(r"^\s*mWakefulness=(\w+)", state, re.M)
+        locks = re.findall(r"^\s*(?:showing|mIsShowing)=(true|false)\s*$", state, re.M)
+        if not power or not locks:
+            raise ImportFailure("Cannot determine phone lock state. Unlock it and retry without waiting.")
+        return power == ["Awake"] and all(flag == "false" for flag in locks)
+
+    def wait_for_unlock(self, deadline):
+        while time.monotonic() < deadline:
+            if self.unlocked():
+                # Allow the lock screen transition to finish before launching.
+                time.sleep(1)
+                if time.monotonic() < deadline and self.unlocked():
+                    print("Phone unlocked. Leave it awake and untouched for export.", flush=True)
+                    return
+            time.sleep(2)
+        raise ImportFailure("Timed out waiting for unlock. No fresh export requested.")
+
+    def night_folder(self, night):
+        # Only stage audio for a unique noon-to-noon candidate. The CSV is authoritative.
+        tomorrow = night + timedelta(days=1)
+        patterns = [f"{night:%Y%m%d}_*", f"{tomorrow:%Y%m%d}_*"]
+        paths = " ".join(f"{root}/{APP}/files/samples/{pattern}"
+                         for root in ("/storage/emulated/0", "/storage/*") for pattern in patterns)
+        listing = self.shell(f'for d in {paths}; do if [ -d "$d" ]; then echo "${{d##*/}}"; fi; done')
+        candidates = []
+        for name in listing.splitlines():
+            if not re.fullmatch(r"[0-9]{8}_[0-9]{6}", name):
+                continue
+            start = datetime.strptime(name, "%Y%m%d_%H%M%S")
+            if (start - timedelta(hours=12)).date() == night:
+                candidates.append(name)
+        return candidates[0] if len(candidates) == 1 else None
+
     def open_export(self):
         self.shell(f"am start -W -n {PACKAGE}/.ui.launch.LaunchActivity")
         time.sleep(1)
@@ -191,8 +230,22 @@ def session_for(paths, night):
             raise ImportFailure("Unexpected SnoreLab CSV format.")
         reports.append(rows)
     data, groups = reports
-    if data[1:3] != groups[1:3]:
-        raise ImportFailure("CSV export timestamps or devices differ.")
+    if data[2] != groups[2]:
+        raise ImportFailure("CSV devices differ.")
+    if data[1] != groups[1]:
+        # SnoreLab timestamps the two files separately. Accept adjacent
+        # seconds only within the same named export minute on the same device.
+        try:
+            a, b = [datetime.strptime(rows[1][0], "%Y-%m-%d %H:%M:%S") for rows in reports]
+        except ValueError as exc:
+            raise ImportFailure("CSV export timestamps differ.") from exc
+        month = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()[a.month - 1]
+        suffix = f" {month} {a:%Y %H %M}.csv"
+        if (len(data[1]) != 1 or len(groups[1]) != 1 or
+                abs(a - b) != timedelta(seconds=1) or a.minute != b.minute or
+                any(path.name not in (f"{prefix}-{a.day}{suffix}", f"{prefix}-{a.day:02}{suffix}")
+                    for path, prefix in zip(paths, REPORTS))):
+            raise ImportFailure("CSV export timestamps differ.")
     column = data[3].index("Start time")
     starts = set()
     for row in data[4:]:
@@ -232,15 +285,56 @@ def publish(source, target):
     os.link(source, target)
 
 
-def sync(phone, dest, night, cached=False):
+def stage_audio(phone, remote, manifest, audio, clips):
+    missing = [n for n, digest in manifest.items() if not existing(audio / n, digest)]
+    print(f"Transferring {len(missing)} of {len(manifest)} clips…", flush=True)
+    if len(missing) == len(manifest):
+        phone.pull(remote, clips)
+    elif missing:
+        clips.mkdir()
+        for name in missing:
+            phone.pull(f"{remote}/{name}", clips / name)
+    if missing:
+        if set(p.name for p in clips.iterdir()) != set(missing):
+            raise ImportFailure("Recording folder changed during transfer.")
+        for name in missing:
+            if checksum(clips / name) != manifest[name]:
+                raise ImportFailure(f"Recording verification failed: {name}")
+    return missing
+
+
+def defer_export(phone, night, dest, stage, seconds):
+    if phone.unlocked():
+        return None
+    deadline = time.monotonic() + seconds
+    print("Phone locked or asleep. Checking available audio before export…", flush=True)
+    staged = None
+    try:
+        candidate = phone.night_folder(night)
+        if candidate:
+            remote, manifest = phone.recordings(candidate)
+            audio = directory(directory(dest / "Audio") / night.isoformat())
+            stage_audio(phone, remote, manifest, audio, stage / "early")
+            staged = (remote, manifest)
+    except (ImportFailure, ValueError, OSError, subprocess.TimeoutExpired):
+        print("Audio unavailable for staging. Will retry after export.", flush=True)
+    print("Waiting for normal phone unlock. Keep USB connected. Ctrl-C cancels.", flush=True)
+    phone.wait_for_unlock(deadline)
+    return staged
+
+
+def sync(phone, dest, night, cached=False, wait_unlock=0):
     root = Path(__file__).resolve().parent
     if dest.resolve().is_relative_to(root) or any((p / ".git").exists() for p in (dest.resolve(), *dest.resolve().parents)):
         raise ImportFailure("Choose a private destination outside the source tree and Git repositories.")
     directory(dest)
-    print("Checking cached reports…" if cached else "Opening SnoreLab export…", flush=True)
-    pair = phone.export(cached)
     with tempfile.TemporaryDirectory(dir=dest, prefix=".import-") as tmp:
         stage = Path(tmp)
+        staged = None
+        if wait_unlock and not cached:
+            staged = defer_export(phone, night, dest, stage, wait_unlock)
+        print("Checking cached reports…" if cached else "Opening SnoreLab export…", flush=True)
+        pair = phone.export(cached)
         reports = [stage / name for name in pair]
         inventory = phone.inventory()
         for path in reports:
@@ -257,23 +351,18 @@ def sync(phone, dest, night, cached=False):
         print(f"Verified both CSVs ({len(pending)} new). Checking phone recordings…", flush=True)
         remote, manifest = phone.recordings(session)
         audio = directory(directory(dest / "Audio") / night.isoformat())
-        missing = [n for n, digest in manifest.items() if not existing(audio / n, digest)]
-        clips = stage / "clips"
-        print(f"Transferring {len(missing)} of {len(manifest)} clips…", flush=True)
-        if len(missing) == len(manifest):
-            phone.pull(remote, clips)
-        elif missing:
-            clips.mkdir()
-            for name in missing:
-                phone.pull(f"{remote}/{name}", clips / name)
-        if missing:
-            if set(p.name for p in clips.iterdir()) != set(missing):
-                raise ImportFailure("Recording folder changed during transfer.")
+        # Recheck the phone after the wait. Never publish speculative audio.
+        if staged == (remote, manifest):
+            clips = stage / "early"
+            missing = [n for n, digest in manifest.items() if not existing(audio / n, digest)]
             for name in missing:
                 if checksum(clips / name) != manifest[name]:
                     raise ImportFailure(f"Recording verification failed: {name}")
-            for name in missing:
-                publish(clips / name, audio / name)
+        else:
+            clips = stage / "clips"
+            missing = stage_audio(phone, remote, manifest, audio, clips)
+        for name in missing:
+            publish(clips / name, audio / name)
         print(f"{night}: {len(manifest)} verified recordings, {len(missing)} added.")
 
 
@@ -284,10 +373,17 @@ def main():
                         help="evening YYYY-MM-DD (default yesterday)")
     parser.add_argument("--serial", help="ADB device serial")
     parser.add_argument("--cached", action="store_true", help="use latest complete cached pair without UI")
+    parser.add_argument("--wait-unlock", type=int, default=0, metavar="SECONDS",
+                        help="stage audio and wait for a normal unlock before a fresh export")
     args = parser.parse_args()
+    if args.wait_unlock < 0 or (args.wait_unlock and args.cached):
+        parser.error("--wait-unlock needs nonnegative seconds and a fresh export")
     os.umask(0o077)
     try:
-        sync(device(args.serial), args.destination, args.night, args.cached)
+        sync(device(args.serial), args.destination, args.night, args.cached, args.wait_unlock)
+    except KeyboardInterrupt:
+        print("Import cancelled.", file=sys.stderr)
+        return 130
     except (ImportFailure, OSError, ValueError, IndexError, KeyError, csv.Error,
             ET.ParseError, subprocess.TimeoutExpired) as exc:
         print(f"Import failed: {exc}", file=sys.stderr)

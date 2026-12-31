@@ -25,6 +25,15 @@ background. Use only a trusted phone and disable debugging when finished.
 - The default night is yesterday on the Mac. Use `--night YYYY-MM-DD` for
   another evening. Phone and Mac should use the same local calendar.
 - Use `--serial SERIAL` to select one authorized device.
+- Use `--wait-unlock 3600` to start with an authorized, locked phone after
+  recording ends. Keep the command running and USB connected. The importer
+  checks for one candidate audio folder and stages missing clips privately.
+  It waits up to an hour for the phone to be awake with the lock screen
+  dismissed, then opens SnoreLab automatically. Leave the phone untouched
+  during export. The fresh CSV selects the session and the importer verifies
+  the recording checksums again before publishing any clips.
+- Ctrl-C cancels the wait. The default is immediate export. If the device
+  does not expose its lock state, unlock it first and omit `--wait-unlock`.
 - Use `--cached` to retry from the latest complete cached pair without UI.
   The cache may be cleared by Android. A normal run requires a fresh pair.
 - Full CSV exports can contain previous nights and notes. Both files go in
